@@ -1,16 +1,17 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  Check,
+  ArrowLeft,
   Map as MapIcon,
+  Menu,
   Phone,
   Route,
+  ShieldAlert,
   Sun,
   UserSquare2,
   X,
 } from 'lucide-react';
 import {
-  ASSETS,
   INITIAL_ALERTS,
   INITIAL_PROFILE,
   INITIAL_RIDERS,
@@ -27,9 +28,10 @@ import {
   Waypoint,
   formatCurrentTimeHHMM,
   getLatLngAtProgress,
+  haversineKm,
   isRiderOffline,
 } from './data/roadbornData';
-import { MapaView, MapSelection } from './components/MapaView';
+import { MapaView, MapSelection, TopAlertBanner } from './components/MapaView';
 import { ViajeView } from './components/ViajeView';
 import { AlertasView } from './components/AlertasView';
 import { FichaView } from './components/FichaView';
@@ -58,33 +60,73 @@ function loadSavedProfile(): RiderProfile {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabId>('mapa');
+  const [menuOpen, setMenuOpen] = useState<boolean>(false);
   const [riders, setRiders] = useState<Rider[]>(INITIAL_RIDERS);
   const [waypoints, setWaypoints] = useState<Waypoint[]>(INITIAL_WAYPOINTS);
   const [alerts, setAlerts] = useState<PackAlert[]>(INITIAL_ALERTS);
   const [profile, setProfile] = useState<RiderProfile>(loadSavedProfile);
   const [ridePhase, setRidePhase] = useState<RidePhase>('en_ruta');
   const [ownSignal, setOwnSignal] = useState<OwnSignalState>('fuerte');
-  const [isSimulating, setIsSimulating] = useState<boolean>(true);
   const [extremeSunlight, setExtremeSunlight] = useState<boolean>(false);
   const [soundAlerts, setSoundAlerts] = useState<boolean>(true);
   const [mapSelection, setMapSelection] = useState<MapSelection>(null);
   const [fallModalOpen, setFallModalOpen] = useState<boolean>(false);
-  const [emblemError, setEmblemError] = useState<boolean>(false);
-  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [activeBanner, setActiveBanner] = useState<TopAlertBanner | null>(null);
+  const [sentFeedback, setSentFeedback] = useState<string | null>(null);
   const [activeCall, setActiveCall] = useState<{
     name: string;
     phone: string;
   } | null>(null);
 
-  const showToast = useCallback((msg: string) => {
-    setToastMessage(msg);
+  const bannerTimerRef = useRef<number | null>(null);
+  const feedbackTimerRef = useRef<number | null>(null);
+
+  const triggerTopBanner = useCallback((banner: TopAlertBanner) => {
+    setActiveBanner(banner);
+    if (bannerTimerRef.current !== null) {
+      window.clearTimeout(bannerTimerRef.current);
+    }
+    // Rule 5: Visible for exactly 5 seconds then disappears automatically
+    bannerTimerRef.current = window.setTimeout(() => {
+      setActiveBanner(null);
+      bannerTimerRef.current = null;
+    }, 5000);
+  }, []);
+
+  const flashSentFeedback = useCallback((label: string) => {
+    setSentFeedback(label);
+    if (feedbackTimerRef.current !== null) {
+      window.clearTimeout(feedbackTimerRef.current);
+    }
+    feedbackTimerRef.current = window.setTimeout(() => {
+      setSentFeedback(null);
+      feedbackTimerRef.current = null;
+    }, 2200);
   }, []);
 
   useEffect(() => {
-    if (!toastMessage) return;
-    const timer = window.setTimeout(() => setToastMessage(null), 4000);
+    return () => {
+      if (bannerTimerRef.current !== null) {
+        window.clearTimeout(bannerTimerRef.current);
+      }
+      if (feedbackTimerRef.current !== null) {
+        window.clearTimeout(feedbackTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Demo incoming alert shortly after launch so the 5s single-line banner is visible in action
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      triggerTopBanner({
+        id: 'demo-in-1',
+        category: 'mal_asfalto',
+        roadName: 'Toro',
+        distanceKm: '2.4',
+      });
+    }, 2400);
     return () => window.clearTimeout(timer);
-  }, [toastMessage]);
+  }, [triggerTopBanner]);
 
   useEffect(() => {
     document.documentElement.setAttribute(
@@ -97,19 +139,17 @@ export default function App() {
     try {
       localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(profile));
     } catch {
-      // Ignore storage errors in restricted frames
+      // ignore storage restrictions
     }
   }, [profile]);
 
-  // Gentle live pack movement simulation along Ruta PY02-PY08 (offline riders stay at last known position)
+  // Live gentle movement for connected motorcycles along Paraguay route
   useEffect(() => {
-    if (!isSimulating || ridePhase === 'en_parada') return;
+    if (ridePhase === 'en_parada') return;
     const interval = window.setInterval(() => {
       setRiders((prev) =>
         prev.map((rider, index) => {
-          if (isRiderOffline(rider)) {
-            return rider;
-          }
+          if (isRiderOffline(rider)) return rider;
           const step = ridePhase === 'reagrupando' ? 0.0007 : 0.0014;
           let nextProgress = rider.routeProgress + step;
           if (nextProgress > 0.94) {
@@ -126,7 +166,7 @@ export default function App() {
       );
     }, 1800);
     return () => window.clearInterval(interval);
-  }, [isSimulating, ridePhase]);
+  }, [ridePhase]);
 
   const currentUser = useMemo(
     () => riders.find((r) => r.isCurrentUser) ?? riders[1],
@@ -139,17 +179,13 @@ export default function App() {
   );
 
   const currentKm = Math.round(currentUser.routeProgress * ROUTE_INFO.totalKm);
-  const currentCoords = useMemo(
-    () => getLatLngAtProgress(currentUser.routeProgress),
-    [currentUser.routeProgress]
-  );
 
-  const unacknowledgedAlertsCount = useMemo(
+  const unreadAlertsCount = useMemo(
     () =>
       alerts.filter(
-        (a) => a.pendingSend || !a.acknowledgedBy.includes('Halcón')
+        (a) => a.pendingSend || !a.acknowledgedBy.includes(profile.nickname)
       ).length,
-    [alerts]
+    [alerts, profile.nickname]
   );
 
   const simulateAudioListeners = useCallback(
@@ -181,7 +217,7 @@ export default function App() {
       const newAlert: PackAlert = {
         id: `al-${Date.now()}`,
         category,
-        title: cfg.defaultTitle,
+        title: cfg.label,
         detail: cfg.defaultDetail,
         senderNickname: profile.nickname,
         senderRank: profile.role,
@@ -192,12 +228,16 @@ export default function App() {
         pendingSend: isOffline,
       };
       setAlerts((prev) => [newAlert, ...prev]);
-      setMapSelection({ type: 'alert', id: newAlert.id });
-      showToast(
-        isOffline
-          ? `Sin señal: "${cfg.label}" quedó Pendiente de envío (${profile.nickname} • ${profile.role} • ${sentTime})`
-          : `Alerta "${cfg.label}" enviada · ${profile.nickname} • ${profile.role} • ${sentTime}`
-      );
+      flashSentFeedback(isOffline ? 'Pendiente' : 'Enviado');
+
+      if (!isOffline) {
+        triggerTopBanner({
+          id: newAlert.id,
+          category,
+          roadName: profile.nickname,
+          distanceKm: '0.0',
+        });
+      }
     },
     [
       ownSignal,
@@ -205,7 +245,8 @@ export default function App() {
       profile.role,
       currentKm,
       currentUser.routeProgress,
-      showToast,
+      flashSentFeedback,
+      triggerTopBanner,
     ]
   );
 
@@ -217,8 +258,8 @@ export default function App() {
       const newAudio: PackAlert = {
         id,
         category: 'audio',
-        title: `Audio walkie-talkie (0:${String(durationSec).padStart(2, '0')})`,
-        detail: `Mensaje de voz grupal enviado desde el Km ${currentKm}.`,
+        title: `Audio 0:${String(durationSec).padStart(2, '0')}`,
+        detail: `Km ${currentKm}`,
         senderNickname: profile.nickname,
         senderRank: profile.role,
         sentTime,
@@ -230,22 +271,15 @@ export default function App() {
         listenedByCount: isOffline ? 0 : 1,
       };
       setAlerts((prev) => [newAudio, ...prev]);
-
-      if (isOffline) {
-        showToast(
-          `Sin señal: audio (0:${String(durationSec).padStart(
-            2,
-            '0'
-          )}) guardado como Pendiente de envío`
-        );
-      } else {
-        showToast(
-          `Audio enviado al grupo (0:${String(durationSec).padStart(
-            2,
-            '0'
-          )}) · Escuchado por 1`
-        );
+      flashSentFeedback(isOffline ? 'Pendiente' : 'Enviado');
+      if (!isOffline) {
         simulateAudioListeners(id, connectedRidersCount);
+        triggerTopBanner({
+          id,
+          category: 'audio',
+          roadName: profile.nickname,
+          distanceKm: '0.0',
+        });
       }
     },
     [
@@ -255,15 +289,16 @@ export default function App() {
       profile.role,
       currentUser.routeProgress,
       connectedRidersCount,
-      showToast,
+      flashSentFeedback,
       simulateAudioListeners,
+      triggerTopBanner,
     ]
   );
 
   const handleRetryPendingAlert = useCallback(
     (alertId: string) => {
       if (ownSignal === 'sin_senal') {
-        showToast('Todavía sin señal: tocá "Señal propia" en Mapa para reconectar');
+        flashSentFeedback('Sin señal');
         return;
       }
       const sentTime = formatCurrentTimeHHMM();
@@ -283,84 +318,49 @@ export default function App() {
       if (target?.category === 'audio') {
         simulateAudioListeners(alertId, connectedRidersCount);
       }
-      showToast('Envío completado al recuperar señal');
+      flashSentFeedback('Enviado');
     },
     [
       ownSignal,
       alerts,
       connectedRidersCount,
-      showToast,
+      flashSentFeedback,
       simulateAudioListeners,
     ]
   );
 
-  const handleDispatchFallCrashAlert = useCallback(
-    (reason: 'timeout' | 'not_false_alarm') => {
-      const sentTime = formatCurrentTimeHHMM();
-      const isOffline = ownSignal === 'sin_senal';
-      const coordLabel = `${currentCoords[0].toFixed(4)}, ${currentCoords[1].toFixed(4)}`;
-      const newAlert: PackAlert = {
-        id: `al-fall-${Date.now()}`,
-        category: 'accidente',
-        title:
-          reason === 'timeout'
-            ? 'Caída detectada · Alerta automática enviada'
-            : 'Caída confirmada · Asistencia inmediata',
-        detail: `Ubicación enviada al grupo: Km ${currentKm} (${ROUTE_INFO.highway} · GPS ${coordLabel}). Ficha médica visible en pantalla.`,
-        senderNickname: profile.nickname,
-        senderRank: profile.role,
-        sentTime,
-        km: currentKm,
-        routeProgress: currentUser.routeProgress,
-        acknowledgedBy: [profile.nickname],
-        pendingSend: isOffline,
-      };
-      setAlerts((prev) => [newAlert, ...prev]);
-      setMapSelection({ type: 'alert', id: newAlert.id });
-    },
-    [
-      ownSignal,
-      currentCoords,
-      currentKm,
-      profile.nickname,
-      profile.role,
-      currentUser.routeProgress,
-    ]
-  );
-
-  const handleFalseAlarmConfirmed = useCallback(() => {
-    showToast('Falsa alarma registrada · No se envió alerta al grupo');
-  }, [showToast]);
+  const handleDispatchFallCrashAlert = useCallback(() => {
+    const sentTime = formatCurrentTimeHHMM();
+    const isOffline = ownSignal === 'sin_senal';
+    const newAlert: PackAlert = {
+      id: `al-fall-${Date.now()}`,
+      category: 'accidente',
+      title: 'Caída detectada',
+      detail: `Km ${currentKm}`,
+      senderNickname: profile.nickname,
+      senderRank: profile.role,
+      sentTime,
+      km: currentKm,
+      routeProgress: currentUser.routeProgress,
+      acknowledgedBy: [profile.nickname],
+      pendingSend: isOffline,
+    };
+    setAlerts((prev) => [newAlert, ...prev]);
+  }, [ownSignal, currentKm, profile.nickname, profile.role, currentUser.routeProgress]);
 
   const handleAcknowledgeAlert = (alertId: string) => {
     setAlerts((prev) =>
       prev.map((a) => {
         if (a.id !== alertId) return a;
-        const already = a.acknowledgedBy.includes('Halcón');
+        const already = a.acknowledgedBy.includes(profile.nickname);
         return {
           ...a,
           acknowledgedBy: already
-            ? a.acknowledgedBy.filter((n) => n !== 'Halcón')
-            : [...a.acknowledgedBy, 'Halcón'],
+            ? a.acknowledgedBy.filter((n) => n !== profile.nickname)
+            : [...a.acknowledgedBy, profile.nickname],
         };
       })
     );
-  };
-
-  const handleTriggerRegroup = () => {
-    setRidePhase('reagrupando');
-    showToast('Señal de reagrupe enviada a los 8 integrantes del pelotón');
-  };
-
-  const handleChangeRidePhase = (phase: RidePhase) => {
-    setRidePhase(phase);
-    const label =
-      phase === 'en_ruta'
-        ? 'Pelotón en ruta'
-        : phase === 'en_parada'
-        ? 'Pelotón en parada'
-        : 'Reagrupando formación';
-    showToast(`Estado actualizado: ${label}`);
   };
 
   const handleCheckInSelf = () => {
@@ -370,7 +370,7 @@ export default function App() {
         r.isCurrentUser ? { ...r, checkedIn: true, lastCheckIn: timeStr } : r
       )
     );
-    showToast(`Posición confirmada en Km ${currentKm} (${timeStr})`);
+    flashSentFeedback('Confirmado');
   };
 
   const handleToggleWaypointDone = (waypointId: string) => {
@@ -399,7 +399,7 @@ export default function App() {
           : r
       )
     );
-    showToast('Ficha personal y código QR guardados');
+    flashSentFeedback('Guardado');
   };
 
   const handleAdjustFuel = (delta: number) => {
@@ -422,40 +422,19 @@ export default function App() {
     });
   };
 
-  const handleFocusOnMap = (sel: MapSelection) => {
-    setMapSelection(sel);
-    setActiveTab('mapa');
-  };
-
-  const handleNotifyRider = (rider: Rider) => {
-    showToast(`Señal de intercom enviada a ${rider.nickname} (#${rider.position})`);
-  };
-
   const handleCycleOwnSignal = () => {
-    setOwnSignal((prev) => {
-      const next: OwnSignalState =
-        prev === 'fuerte'
-          ? 'media'
-          : prev === 'media'
-          ? 'debil'
-          : prev === 'debil'
-          ? 'sin_senal'
-          : 'fuerte';
-      const label =
-        next === 'fuerte'
-          ? '4G Fuerte'
-          : next === 'media'
-          ? '3G Media'
-          : next === 'debil'
-          ? 'Débil · solo GPS'
-          : 'Sin señal (los envíos quedan Pendiente de envío)';
-      showToast(`Señal propia: ${label}`);
-      return next;
-    });
+    setOwnSignal((prev) =>
+      prev === 'fuerte'
+        ? 'media'
+        : prev === 'media'
+        ? 'debil'
+        : prev === 'debil'
+        ? 'sin_senal'
+        : 'fuerte'
+    );
   };
 
   const handleReconnectRider = (riderId: string) => {
-    const target = riders.find((r) => r.id === riderId);
     setRiders((prev) =>
       prev.map((r) =>
         r.id === riderId
@@ -464,281 +443,301 @@ export default function App() {
               lastReportMinutesAgo: 0,
               speedKmh: 91,
               checkedIn: true,
-              lastCheckIn: 'Ahora',
+              lastCheckIn: formatCurrentTimeHHMM(),
             }
           : r
       )
     );
-    if (target) {
-      showToast(`${target.nickname} recuperó señal en vivo`);
+  };
+
+  const handleFocusOnMap = (sel: MapSelection) => {
+    setMapSelection(sel);
+    setActiveTab('mapa');
+    if (sel?.type === 'alert') {
+      const al = alerts.find((a) => a.id === sel.id);
+      if (al) {
+        const dist = haversineKm(
+          getLatLngAtProgress(currentUser.routeProgress),
+          getLatLngAtProgress(al.routeProgress)
+        ).toFixed(1);
+        triggerTopBanner({
+          id: al.id,
+          category: al.category,
+          roadName: al.senderNickname,
+          distanceKm: dist,
+        });
+      }
     }
   };
 
-  const navItems: Array<{
-    id: TabId;
-    label: string;
-    icon: React.FC<{ className?: string }>;
-  }> = [
-    { id: 'mapa', label: 'Mapa', icon: MapIcon },
-    { id: 'viaje', label: 'Viaje', icon: Route },
-    {
-      id: 'alertas',
-      label:
-        unacknowledgedAlertsCount > 0
-          ? `Alertas (${unacknowledgedAlertsCount})`
-          : 'Alertas',
-      icon: AlertTriangle,
-    },
-    { id: 'ficha', label: 'Mi ficha', icon: UserSquare2 },
-  ];
+  const openSection = (tab: TabId) => {
+    setActiveTab(tab);
+    setMenuOpen(false);
+  };
+
+  const screenTitle =
+    activeTab === 'viaje'
+      ? 'Viaje'
+      : activeTab === 'alertas'
+      ? 'Alertas'
+      : 'Mi ficha';
 
   return (
-    <div className="min-h-screen bg-[var(--rb-bg)] text-[var(--rb-text-primary)] flex flex-col">
-      {/* Compact Non-Sticky Header */}
-      <header className="w-full border-b-2 border-[var(--rb-border)] bg-[var(--rb-surface)]">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-3 flex items-center justify-between gap-4">
-          <button
-            type="button"
-            onClick={() => setActiveTab('mapa')}
-            className="flex items-center gap-3 text-left min-h-[52px] shrink-0"
-          >
-            <div className="w-11 h-11 rounded-xl overflow-hidden border border-[var(--rb-accent)] bg-black flex items-center justify-center shrink-0">
-              {!emblemError ? (
-                <img
-                  src={ASSETS.emblem}
-                  alt="Emblema Roadborn Widows Sons"
-                  referrerPolicy="no-referrer"
-                  onError={() => setEmblemError(true)}
-                  className="w-full h-full object-cover"
-                />
-              ) : (
-                <span className="font-display text-lg font-extrabold text-[var(--rb-accent)]">
-                  RB
-                </span>
-              )}
-            </div>
-            <span className="font-display text-3xl font-extrabold tracking-tight text-white whitespace-nowrap shrink-0">
-              Roadborn
-            </span>
-          </button>
+    <div className="min-h-screen bg-[var(--rb-bg)] text-[var(--rb-text-primary)]">
+      {/* Rule 1 & Rule 6: 100% Fullscreen Map with NO Bottom Tab Bar */}
+      {activeTab === 'mapa' ? (
+        <MapaView
+          riders={riders}
+          ownSignal={ownSignal}
+          selection={mapSelection}
+          activeBanner={activeBanner}
+          sentFeedback={sentFeedback}
+          onSelect={setMapSelection}
+          onCycleOwnSignal={handleCycleOwnSignal}
+          onOpenMenu={() => setMenuOpen(true)}
+          onSendOneTapAlert={handleSendOneTapAlert}
+          onSendAudio={handleSendAudio}
+          onReconnectRider={handleReconnectRider}
+        />
+      ) : (
+        <div className="min-h-screen flex flex-col">
+          {/* Minimalist Sub-Screen Header (Back to Map + Bold Title + Menu) */}
+          <header className="sticky top-0 z-30 h-16 px-3 sm:px-6 bg-[#08090B]/95 backdrop-blur-md border-b-2 border-[var(--rb-border-strong)] flex items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={() => setActiveTab('mapa')}
+              className="glove-btn min-h-[52px] px-4 rounded-2xl bg-[var(--rb-accent)] text-black font-extrabold text-lg flex items-center gap-2 whitespace-nowrap shrink-0"
+            >
+              <ArrowLeft className="w-6 h-6 stroke-[3]" />
+              Mapa
+            </button>
 
-          <div className="hidden md:flex items-center gap-2.5 text-sm text-[var(--rb-text-secondary)] truncate">
-            <span className="font-bold text-white whitespace-nowrap">
-              {ROUTE_INFO.name}
-            </span>
-            <span aria-hidden="true">·</span>
-            <span className="whitespace-nowrap">Widows Sons Paraguay</span>
-            <span aria-hidden="true">·</span>
-            <span className="font-mono-tabular font-bold text-[var(--rb-accent)] whitespace-nowrap">
-              Km {currentKm} / {ROUTE_INFO.totalKm}
-            </span>
-          </div>
+            <h1 className="font-display text-3xl font-extrabold text-white truncate">
+              {screenTitle}
+            </h1>
 
-          <button
-            type="button"
-            onClick={() => setExtremeSunlight((v) => !v)}
-            aria-pressed={extremeSunlight}
-            className={`glove-btn rounded-2xl border-2 px-4 sm:px-5 font-bold text-sm sm:text-base flex items-center gap-2 whitespace-nowrap shrink-0 ${
-              extremeSunlight
-                ? 'bg-[var(--rb-accent)] text-black border-[#FFD566]'
-                : 'bg-[var(--rb-surface-elevated)] text-white border-[var(--rb-border-strong)] hover:border-[var(--rb-accent)]'
-            }`}
-          >
-            <Sun className="w-5 h-5 stroke-[2.5] shrink-0" />
-            <span>{extremeSunlight ? 'Modo sol: Alto' : 'Modo sol'}</span>
-          </button>
+            <button
+              type="button"
+              onClick={() => setMenuOpen(true)}
+              aria-label="Abrir menú"
+              className="w-12 h-12 rounded-xl bg-[var(--rb-surface-elevated)] border-2 border-[var(--rb-border-strong)] text-white flex items-center justify-center shrink-0"
+            >
+              <Menu className="w-6 h-6 stroke-[2.5]" />
+            </button>
+          </header>
+
+          <main className="flex-1 pb-10">
+            {activeTab === 'viaje' && (
+              <ViajeView
+                riders={riders}
+                waypoints={waypoints}
+                ridePhase={ridePhase}
+                onChangeRidePhase={setRidePhase}
+                onCheckInSelf={handleCheckInSelf}
+                onToggleWaypointDone={handleToggleWaypointDone}
+                onFocusWaypointOnMap={(id) =>
+                  handleFocusOnMap({ type: 'waypoint', id })
+                }
+                onFocusRiderOnMap={(id) =>
+                  handleFocusOnMap({ type: 'rider', id })
+                }
+              />
+            )}
+
+            {activeTab === 'alertas' && (
+              <AlertasView
+                alerts={alerts}
+                totalRiders={riders.length}
+                ownSignal={ownSignal}
+                onSendOneTapAlert={handleSendOneTapAlert}
+                onAcknowledgeAlert={handleAcknowledgeAlert}
+                onFocusAlertOnMap={(id) =>
+                  handleFocusOnMap({ type: 'alert', id })
+                }
+                onRetryPendingAlert={handleRetryPendingAlert}
+              />
+            )}
+
+            {activeTab === 'ficha' && (
+              <FichaView
+                profile={profile}
+                extremeSunlight={extremeSunlight}
+                soundAlerts={soundAlerts}
+                onUpdateProfile={handleUpdateProfile}
+                onAdjustFuel={handleAdjustFuel}
+                onToggleSunlight={() => setExtremeSunlight((v) => !v)}
+                onToggleSound={() => setSoundAlerts((v) => !v)}
+                onSimulateCall={(name, phone) => setActiveCall({ name, phone })}
+                onSimulateFall={() => setFallModalOpen(true)}
+              />
+            )}
+          </main>
         </div>
-      </header>
+      )}
 
-      {/* Main Content Area */}
-      <main className="flex-1 pb-24">
-        {activeTab === 'mapa' && (
-          <MapaView
-            riders={riders}
-            waypoints={waypoints}
-            alerts={alerts}
-            ridePhase={ridePhase}
-            ownSignal={ownSignal}
-            isSimulating={isSimulating}
-            selection={mapSelection}
-            onSelect={setMapSelection}
-            onToggleSimulating={() => setIsSimulating((s) => !s)}
-            onCycleOwnSignal={handleCycleOwnSignal}
-            onSendOneTapAlert={handleSendOneTapAlert}
-            onSendAudio={handleSendAudio}
-            onTriggerRegroup={handleTriggerRegroup}
-            onSimulateFall={() => setFallModalOpen(true)}
-            onAcknowledgeAlert={handleAcknowledgeAlert}
-            onToggleWaypointDone={handleToggleWaypointDone}
-            onNotifyRider={handleNotifyRider}
-            onReconnectRider={handleReconnectRider}
-          />
-        )}
-
-        {activeTab === 'viaje' && (
-          <ViajeView
-            riders={riders}
-            waypoints={waypoints}
-            ridePhase={ridePhase}
-            onChangeRidePhase={handleChangeRidePhase}
-            onCheckInSelf={handleCheckInSelf}
-            onToggleWaypointDone={handleToggleWaypointDone}
-            onFocusWaypointOnMap={(id) =>
-              handleFocusOnMap({ type: 'waypoint', id })
-            }
-            onFocusRiderOnMap={(id) => handleFocusOnMap({ type: 'rider', id })}
-          />
-        )}
-
-        {activeTab === 'alertas' && (
-          <AlertasView
-            alerts={alerts}
-            totalRiders={riders.length}
-            currentKm={currentKm}
-            ownSignal={ownSignal}
-            onSendOneTapAlert={handleSendOneTapAlert}
-            onAcknowledgeAlert={handleAcknowledgeAlert}
-            onFocusAlertOnMap={(id) => handleFocusOnMap({ type: 'alert', id })}
-            onRetryPendingAlert={handleRetryPendingAlert}
-          />
-        )}
-
-        {activeTab === 'ficha' && (
-          <FichaView
-            profile={profile}
-            extremeSunlight={extremeSunlight}
-            soundAlerts={soundAlerts}
-            onUpdateProfile={handleUpdateProfile}
-            onAdjustFuel={handleAdjustFuel}
-            onToggleSunlight={() => setExtremeSunlight((v) => !v)}
-            onToggleSound={() => {
-              setSoundAlerts((v) => !v);
-              showToast(
-                !soundAlerts
-                  ? 'Avisos por intercom activados'
-                  : 'Avisos por intercom silenciados'
-              );
-            }}
-            onSimulateCall={(name, phone) => setActiveCall({ name, phone })}
-            onSimulateFall={() => setFallModalOpen(true)}
-          />
-        )}
-      </main>
-
-      {/* High-Contrast Confirmation Toast */}
-      {toastMessage && (
+      {/* Rule 6: Compact Glove-Friendly Navigation Menu Drawer */}
+      {menuOpen && (
         <div
-          role="status"
-          aria-live="polite"
-          className="fixed bottom-24 left-1/2 -translate-x-1/2 z-[600] w-[calc(100%-2rem)] max-w-lg rounded-2xl bg-[#12151B] border-2 border-[var(--rb-accent)] px-4 py-3.5 shadow-2xl flex items-center justify-between gap-3"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Menú Roadborn"
+          className="fixed inset-0 z-[700] bg-black/80 backdrop-blur-sm flex justify-end"
+          onClick={() => setMenuOpen(false)}
         >
-          <div className="flex items-center gap-3 min-w-0">
-            <span className="w-9 h-9 rounded-xl bg-[var(--rb-accent)] text-black flex items-center justify-center shrink-0">
-              <Check className="w-5 h-5 stroke-[3]" />
-            </span>
-            <p className="text-sm sm:text-base font-bold text-white leading-snug">
-              {toastMessage}
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => setToastMessage(null)}
-            className="min-w-[44px] min-h-[44px] rounded-xl text-[var(--rb-text-secondary)] hover:text-white flex items-center justify-center shrink-0"
-            aria-label="Cerrar aviso"
+          <nav
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-xs h-full bg-[#0C0F14] border-l-2 border-[var(--rb-border-strong)] p-5 flex flex-col justify-between gap-4 overflow-y-auto"
           >
-            <X className="w-5 h-5" />
-          </button>
+            <div className="space-y-3">
+              <div className="flex items-center justify-between pb-3 border-b border-[var(--rb-border)]">
+                <span className="font-display text-3xl font-extrabold text-[var(--rb-accent)]">
+                  Roadborn
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setMenuOpen(false)}
+                  aria-label="Cerrar menú"
+                  className="glove-btn w-16 h-16 rounded-2xl bg-[#1A1F28] border-2 border-[var(--rb-border-strong)] text-white flex items-center justify-center"
+                >
+                  <X className="w-7 h-7 stroke-[2.75]" />
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => openSection('mapa')}
+                className={`glove-btn w-full min-h-[72px] rounded-2xl border-2 px-5 font-extrabold text-xl flex items-center gap-4 ${
+                  activeTab === 'mapa'
+                    ? 'bg-[var(--rb-accent)] text-black border-[#FFD566]'
+                    : 'bg-[#151922] text-white border-[var(--rb-border-strong)]'
+                }`}
+              >
+                <MapIcon className="w-7 h-7 stroke-[2.5] shrink-0" />
+                Mapa
+              </button>
+
+              <button
+                type="button"
+                onClick={() => openSection('viaje')}
+                className={`glove-btn w-full min-h-[72px] rounded-2xl border-2 px-5 font-extrabold text-xl flex items-center gap-4 ${
+                  activeTab === 'viaje'
+                    ? 'bg-[var(--rb-accent)] text-black border-[#FFD566]'
+                    : 'bg-[#151922] text-white border-[var(--rb-border-strong)]'
+                }`}
+              >
+                <Route className="w-7 h-7 stroke-[2.5] shrink-0" />
+                Viaje
+              </button>
+
+              <button
+                type="button"
+                onClick={() => openSection('alertas')}
+                className={`glove-btn w-full min-h-[72px] rounded-2xl border-2 px-5 font-extrabold text-xl flex items-center justify-between gap-3 ${
+                  activeTab === 'alertas'
+                    ? 'bg-[var(--rb-accent)] text-black border-[#FFD566]'
+                    : 'bg-[#151922] text-white border-[var(--rb-border-strong)]'
+                }`}
+              >
+                <span className="flex items-center gap-4">
+                  <AlertTriangle className="w-7 h-7 stroke-[2.5] shrink-0" />
+                  Alertas
+                </span>
+                {unreadAlertsCount > 0 && (
+                  <span className="font-mono-tabular text-lg font-extrabold">
+                    {unreadAlertsCount}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => openSection('ficha')}
+                className={`glove-btn w-full min-h-[72px] rounded-2xl border-2 px-5 font-extrabold text-xl flex items-center gap-4 ${
+                  activeTab === 'ficha'
+                    ? 'bg-[var(--rb-accent)] text-black border-[#FFD566]'
+                    : 'bg-[#151922] text-white border-[var(--rb-border-strong)]'
+                }`}
+              >
+                <UserSquare2 className="w-7 h-7 stroke-[2.5] shrink-0" />
+                Mi ficha
+              </button>
+            </div>
+
+            <div className="space-y-3 pt-4 border-t border-[var(--rb-border)]">
+              <button
+                type="button"
+                onClick={() => setExtremeSunlight((v) => !v)}
+                className={`glove-btn w-full min-h-[68px] rounded-2xl border-2 px-5 font-extrabold text-lg flex items-center justify-between gap-3 ${
+                  extremeSunlight
+                    ? 'bg-[var(--rb-accent)] text-black border-[#FFD566]'
+                    : 'bg-[#151922] text-white border-[var(--rb-border-strong)]'
+                }`}
+              >
+                <span className="flex items-center gap-3">
+                  <Sun className="w-6 h-6 stroke-[2.5]" />
+                  Modo sol
+                </span>
+                <span className="font-mono-tabular text-sm">
+                  {extremeSunlight ? 'ON' : 'OFF'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  setFallModalOpen(true);
+                }}
+                className="glove-btn w-full min-h-[72px] rounded-2xl bg-[#DC2626] border-2 border-[#FCA5A5] text-white font-extrabold text-xl px-5 flex items-center gap-3"
+              >
+                <ShieldAlert className="w-7 h-7 stroke-[2.5] shrink-0" />
+                Simular caída
+              </button>
+            </div>
+          </nav>
         </div>
       )}
 
       {/* Simulated Emergency Call Overlay */}
       {activeCall && (
         <div
-          className="fixed inset-0 z-[700] bg-black/90 backdrop-blur-sm flex items-center justify-center p-4"
+          className="fixed inset-0 z-[950] bg-black/92 backdrop-blur-sm flex items-center justify-center p-4"
           role="dialog"
           aria-modal="true"
-          aria-label="Llamada en curso simulada"
+          aria-label="Llamada simulada"
         >
-          <div className="w-full max-w-md rounded-3xl bg-[#12151B] border-2 border-[#22C55E] p-6 text-center space-y-5">
+          <div className="w-full max-w-sm rounded-3xl bg-[#12151B] border-2 border-[#22C55E] p-6 text-center space-y-5">
             <div className="w-20 h-20 rounded-full bg-[#132A1B] border-2 border-[#22C55E] text-[#4ADE80] mx-auto flex items-center justify-center">
               <Phone className="w-10 h-10 stroke-[2.5]" />
             </div>
             <div>
-              <p className="text-sm font-bold text-[#4ADE80]">
-                Llamando a contacto ICE (prototipo)
-              </p>
-              <h2 className="font-display text-3xl font-extrabold text-white mt-1">
+              <h2 className="font-display text-4xl font-extrabold text-white">
                 {activeCall.name}
               </h2>
-              <p className="font-mono-tabular text-lg text-[var(--rb-text-secondary)] mt-1">
+              <p className="font-mono-tabular text-xl text-[var(--rb-text-secondary)] mt-1">
                 {activeCall.phone}
               </p>
             </div>
             <button
               type="button"
               onClick={() => setActiveCall(null)}
-              className="glove-btn w-full min-h-[72px] rounded-2xl bg-[#DC2626] border-2 border-[#FCA5A5] text-white font-extrabold text-lg"
+              className="glove-btn w-full min-h-[76px] rounded-2xl bg-[#DC2626] border-2 border-[#FCA5A5] text-white font-extrabold text-xl"
             >
-              Cortar llamada
+              Cortar
             </button>
           </div>
         </div>
       )}
 
-      {/* Full-Screen Fall Detection Simulator Modal */}
+      {/* Rule 7: Minimalist Fall Detection Screen */}
       <FallDetectionModal
         isOpen={fallModalOpen}
         profile={profile}
-        currentKm={currentKm}
-        coordinates={currentCoords}
-        ownSignal={ownSignal}
         soundEnabled={soundAlerts}
         onClose={() => setFallModalOpen(false)}
         onDispatchCrashAlert={handleDispatchFallCrashAlert}
-        onFalseAlarmConfirmed={handleFalseAlarmConfirmed}
         onSimulateCall={(name, phone) => setActiveCall({ name, phone })}
       />
-
-      {/* Fixed 4-Tab Bottom Navigation Bar */}
-      <nav
-        aria-label="Navegación principal"
-        className="fixed bottom-0 left-0 right-0 z-[600] bg-[#0A0C10]/95 backdrop-blur-md border-t-2 border-[var(--rb-border-strong)] pb-safe"
-      >
-        <div className="max-w-5xl mx-auto grid grid-cols-4">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const active = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActiveTab(item.id)}
-                aria-current={active ? 'page' : undefined}
-                className={`relative min-h-[68px] px-1 py-2 flex flex-col items-center justify-center gap-1 transition-colors whitespace-nowrap ${
-                  active
-                    ? 'text-[var(--rb-accent)] bg-[#151922]'
-                    : 'text-[var(--rb-text-secondary)] hover:text-white'
-                }`}
-              >
-                {active && (
-                  <span
-                    aria-hidden="true"
-                    className="absolute top-0 inset-x-3 h-1 rounded-b-full bg-[var(--rb-accent)]"
-                  />
-                )}
-                <Icon
-                  className={`w-6 h-6 shrink-0 ${
-                    active ? 'stroke-[2.75]' : 'stroke-[2]'
-                  }`}
-                />
-                <span className="text-xs sm:text-sm font-bold tracking-tight truncate max-w-full">
-                  {item.label}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      </nav>
     </div>
   );
 }
