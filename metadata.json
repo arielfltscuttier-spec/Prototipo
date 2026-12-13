@@ -1,0 +1,6 @@
+{
+  "name": "Roadborn",
+  "description": "App de navegación grupal y seguridad en ruta para viajes en moto del club Widows Sons, diseñada para máxima legibilidad al sol y uso con guantes.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
